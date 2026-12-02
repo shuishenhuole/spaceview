@@ -1,23 +1,53 @@
-# SpaceView（Tauri 2 重构版）
+# SpaceView
 
-一个磁盘空间分析桌面工具，定位类似 SpaceSniffer / WizTree：并行扫描目录树、实时展示扫描进度，并以大文件列表、类型统计和 Treemap 矩形树三种视角帮你找出占空间的「元凶」。
+一个磁盘空间分析桌面工具，定位类似 SpaceSniffer / WizTree：并行扫描磁盘、边扫边实时展示进度，再用大文件列表、类型统计和 Treemap 矩形树三种视角，帮你找出真正占空间的「元凶」。
 
-> 旧版实现（Rust + eframe / egui 0.36）完整保留在 [`old/`](./old/) 目录，供对照参考。本目录是它的 **Tauri 2 重构**：egui 界面层换成 Web 前端，扫描/删除引擎与算法逻辑保留在 Rust 侧。
+跨平台（Windows / macOS / Linux），基于 Tauri 2 + Vue 3 + Rust，安装包轻量、扫描引擎跑在原生侧。
 
-## 从 egui 迁移到了什么
+## 功能特性
 
-| 层 | 旧版（egui） | 重构版（Tauri 2） |
-| --- | --- | --- |
-| 界面 | eframe / egui 0.36 即时模式 | Vue 3 + TypeScript + [shadcn-vue](https://www.shadcn-vue.com/) |
-| 样式 | egui 内置 Visuals + DWM API | Tailwind CSS v4（工具类） + Less（主题变量 / 动画 / 全局样式） |
-| 扫描引擎 | `engine/scanner.rs`（jwalk） | 重写为 `metawalk.rs` + `scanner.rs`：只读目录枚举元数据，不逐文件 stat |
-| 目录树 / 删除 | `engine/tree.rs`、`deleter.rs` | 保留，结果模型仍在 Rust 侧同步 |
-| Treemap 布局 | `engine/treemap.rs`（egui `Rect`） | 移植为纯 TS 算法 `src/lib/treemap.ts`，前端渲染 |
-| 线程通信 | `std::sync::mpsc` | Tauri 事件 `scan://*` / `delete://*` |
-| 文件夹选择 / 打开路径 / 剪贴板 | rfd / `std::process::Command` | `tauri-plugin-dialog` / `-opener` / `-clipboard-manager` |
-| 偏好持久化 | eframe Storage | `localStorage` |
+**扫描**
 
-分层原则与旧版一致：**`src-tauri/src/engine/` 是纯数据与算法，不含任何 UI / Tauri 代码；前端组件只渲染并上报动作，行为统一在 `src/App.vue` 编排。**
+- **元数据扫描**：并行枚举目录，只读枚举结果自带的大小 / 类型，不逐文件 `stat`。实测 `C:\Program Files`（27 万文件 / 94 GB）约 3.4 秒扫完，比逐文件查询快 5～9 倍
+- **边扫边看**：扫描过程中按节拍推送增量结果，三个视图实时长大，不必等全盘结束
+- **暂停 / 继续 / 取消**：暂停时耗时、速度等统计数字冻结不动，恢复后从断点继续
+- **受限目录容错**：无权限目录自动跳过并汇总列出，不中断整次扫描
+- **实时进度**：目录数 / 文件数 / 累计大小 / 当前路径 / 扫描速度
+
+**视图**
+
+- **Treemap 矩形树**：下钻式空间占比图，块形变与淡入过渡，悬停显示路径、大小、占比
+- **大文件 TopN**：按大小 / 名称排序，支持 ↑↓ 光标、空格勾选、Ctrl/Cmd+A 全选、Shift 范围选择
+- **目录树**：左侧递归树，可切换为过滤态扁平列表
+- **按类型统计**：按扩展名聚合大小与数量
+- **联动导航**：点击目录树定位 Treemap；双击文件打开所在目录；Backspace / 面包屑返回上一级
+- **过滤**：名称搜索 + 大小阈值，同时作用于文件列表与目录树
+
+**操作与体验**
+
+- **删除到回收站**：勾选后经确认移入回收站（可恢复）；失败项自动回到勾选集
+- **深色 / 浅色主题**、**中 / 英双语**、**减少动画**：一键切换并持久化
+- **自动更新**：启动后静默检查 GitHub Release，发现新版本弹窗提示；支持手动检查、下载进度与安装后自动重启
+
+## 技术栈
+
+| 层 | 选型 |
+| --- | --- |
+| 桌面框架 | Tauri 2（Rust 后端 + 系统 WebView，Windows 为 WebView2） |
+| 界面 | Vue 3 + TypeScript + [shadcn-vue](https://www.shadcn-vue.com/) |
+| 样式 | Tailwind CSS v4（工具类）+ Less（主题变量 / 动画 / 全局样式） |
+| 扫描引擎 | Rust：`metawalk.rs` 并行元数据枚举 + `scanner.rs` 建树聚合 |
+| 目录模型 / 删除 | Rust：Arena 目录树、`trash` 后台删除 |
+| Treemap 布局 | 纯 TS 实现（`src/lib/treemap.ts`，Squarify） |
+| 前后端通信 | Tauri commands + `scan://*` / `delete://*` 事件流 |
+| 偏好持久化 | `localStorage` |
+| 自动更新 | `tauri-plugin-updater` + GitHub Release 签名清单 |
+
+## 架构
+
+**Rust 侧只负责数据与算法，前端只负责渲染与交互**：`src-tauri/src/engine/` 不含任何 UI / Tauri 代码，可独立做单元测试；组件不直接碰引擎，行为统一在 `src/App.vue` 编排。
+
+扫描的并发模型：worker 线程只做「把目录读成一批元数据」，目录节点分配、父子挂接、TopN 与扩展名统计留在消费线程，树结构单写不加锁；结果通道有界，消费端跟不上时自动形成背压。快照的序列化与 IPC 也在独立线程，不与遍历抢时间。
 
 ## 目录结构
 
@@ -62,9 +92,11 @@ src-tauri/                        # Rust 后端
 │       ├── tree.rs               # 目录 Arena、聚合、删除后模型同步
 │       ├── deleter.rs            # trash 后台删除
 │       └── dto.rs                # 内存结构 → 前端 DTO(camelCase)
-├── tests/engine.rs               # 引擎单元测试(5 项)
+├── tests/engine.rs               # 引擎单元测试(10 项)
 ├── capabilities/default.json     # 插件权限
 └── tauri.conf.json
+
+.github/workflows/tauri.yml       # CI:测试 + 推送 tag 时构建三平台安装包
 ```
 
 ## 前后端通信协议
@@ -85,25 +117,11 @@ src-tauri/                        # Rust 后端
 | event | payload |
 | --- | --- |
 | `scan://tick` | 目录数 / 文件数 / 字节数 / 当前路径 |
-| `scan://snapshot` | 扫描中的部分结果（每秒一次，边扫边看） |
+| `scan://snapshot` | 扫描中的部分结果（按节拍推送，边扫边看） |
 | `scan://done` | 扫描完成结果 |
 | `scan://updated` | 删除后由 Rust 同步好的新结果模型 |
 | `scan://cancelled` / `scan://failed` | 空 / 错误信息 |
 | `delete://started` / `delete://item` / `delete://done` | 删除逐项进度与汇总 |
-
-## 功能特性
-
-- **元数据扫描**：并行枚举目录，只读枚举结果自带的大小 / 类型，不再逐文件 `stat`（Windows 上是额外一次 `CreateFile`）。实测 `C:\Program Files`（27 万文件 / 94 GB）由 17s 降到 3.4s，约 5～9 倍；扫描期间定时推送快照，三个视图实时展示已扫描内容
-- **暂停 / 继续 / 取消**：暂停时耗时、速度等统计数字冻结不动
-- **大文件 TopN**：按大小 / 名称排序，支持 ↑↓ 光标、空格勾选、Ctrl/Cmd+A 全选、Shift 范围选择
-- **按类型统计**：按扩展名聚合大小与数量
-- **Treemap 矩形树**：下钻式空间占比图，块形变 / 淡入过渡，悬停显示路径、大小、占比
-- **联动导航**：点击目录树定位 Treemap；双击文件打开所在目录；Backspace / 面包屑返回上一级
-- **过滤**：名称搜索 + 大小阈值，作用于文件列表与目录树
-- **删除到回收站**：勾选后经确认移入回收站（trash），安全可恢复；失败项自动回到勾选集
-- **深色 / 浅色主题**、**中 / 英双语**、**减少动画**：一键切换并持久化
-- **受限目录容错**：无权限目录自动跳过并汇总列出，不中断扫描
-- **自动更新**：启动后静默检查 GitHub Release，发现新版本弹窗提示；支持手动检查、下载进度与安装后自动重启
 
 ## 开发
 
@@ -126,7 +144,7 @@ npm run dev
 npm run build              # vue-tsc --noEmit && vite build
 npm run tauri build        # 打包桌面应用
 
-cd src-tauri && cargo test # 引擎单元测试(聚合 / TopN / 扩展名 / 删除模型同步)
+cd src-tauri && cargo test # 引擎单元测试(聚合 / TopN / 扩展名 / 删除模型同步 / 取消)
 ```
 
 ## 自动更新与发布
@@ -158,4 +176,4 @@ git push origin v0.2.0
 
 ## 许可
 
-[MIT](./old/LICENSE) © 2026 shuishenhuole
+MIT © 2026 shuishenhuole
