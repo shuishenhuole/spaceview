@@ -3,6 +3,7 @@
 import { HardDriveIcon, SparklesIcon } from "@lucide/vue";
 import { RouterLink } from "vue-router";
 
+import UpdateChecker from "@/components/UpdateChecker.vue";
 import { t } from "@/i18n";
 </script>
 
@@ -16,5 +17,6 @@ import { t } from "@/i18n";
       <SparklesIcon class="size-3.5" />
       {{ t("nav.cleaner") }}
     </RouterLink>
+    <UpdateChecker />
   </nav>
 </template>
