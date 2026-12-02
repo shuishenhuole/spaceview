@@ -21,6 +21,9 @@ tauri = { version = "2", features = [] }
 tauri-plugin-opener = "2"
 tauri-plugin-dialog = "2"
 tauri-plugin-clipboard-manager = "2"
+# 自动更新:检查/下载/安装更新包,并在安装后重启应用
+tauri-plugin-updater = "2"
+tauri-plugin-process = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # 引擎层依赖:并行目录遍历 + 删除到回收站

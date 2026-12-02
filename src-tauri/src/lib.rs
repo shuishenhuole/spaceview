@@ -14,6 +14,10 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
+        // 自动更新插件:从 GitHub Release 的 latest.json 校验签名并拉取安装包
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        // 进程插件:安装更新后由前端触发 relaunch 重启应用
+        .plugin(tauri_plugin_process::init())
         .manage(ScanState::default())
         .invoke_handler(tauri::generate_handler![
             commands::list_drives,
