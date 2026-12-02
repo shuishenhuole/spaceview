@@ -181,8 +181,9 @@ git push origin v1.1.1
 | `incorrect updater private key password: Missing comment in secret key` | `TAURI_SIGNING_PRIVATE_KEY` 实际取到的是空值：Secret 没建在当前仓库、名称拼错，或建成了 Environment secret。用 `gh secret list` 确认名称存在，再用 `gh secret set TAURI_SIGNING_PRIVATE_KEY < .tauri-keys/spaceview` 重设 |
 | `Missing encoded key in secret key` | 把已经是 base64 的私钥又编码了一次。直接粘贴 `spaceview` 文件的原文（单行 base64）即可 |
 | `failed to decode base64 secret key` | Secret 里带了换行或空格（例如 `base64 -w0` 之后又手工折行）。必须是单行、无空白 |
+| `incorrect updater private key password: Wrong password for that key` | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` 被设成了非空值（常见于「留空」时敲了一个空格）。本项目密钥无密码，直接删除该 Secret，让它保持未定义 |
 
-私钥生成时未设密码，`TAURI_SIGNING_PRIVATE_KEY_PASSWORD` 留空即可。工作流在打包前会先校验该 Secret 是否为空，避免白跑一次三平台构建。
+私钥生成时未设密码，`TAURI_SIGNING_PRIVATE_KEY_PASSWORD` **不要创建**（不是填一个空格）。工作流在打包前会先校验私钥是否为空、是否含空白，以及密码 Secret 是否只填了空白字符，避免白跑一次三平台构建。
 
 ## 许可
 
