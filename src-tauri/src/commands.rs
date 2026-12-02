@@ -5,11 +5,16 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+// 启动卸载程序只在 Windows 分支使用,其他平台导入会触发 unused 告警
+#[cfg(windows)]
 use std::process::Command;
 
 use tauri::{AppHandle, Emitter, State};
 
-use crate::engine::{deleter, dto, junk, scanner, uninstall};
+use crate::engine::{deleter, dto, junk, scanner};
+// 卸载命令行解析只在 Windows 分支使用;模块本身仍对所有平台公开(测试直接引用)
+#[cfg(windows)]
+use crate::engine::uninstall;
 use crate::state::ScanState;
 
 /// 枚举可扫描的顶层存储位置(Windows 盘符 / POSIX 挂载点)

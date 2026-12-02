@@ -5,6 +5,8 @@ pub mod commands;
 pub mod engine;
 pub mod state;
 
+// get_webview_window 只在 Windows 的标题栏同步里用到,其他平台无需导入
+#[cfg(windows)]
 use tauri::Manager;
 use state::ScanState;
 

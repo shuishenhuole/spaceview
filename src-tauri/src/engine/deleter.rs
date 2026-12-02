@@ -87,6 +87,8 @@ pub fn run_delete<F: FnMut(DeleteEvent)>(
                     }
                     // trash 在 Windows 上按线程 CoInitializeEx,失败时会 panic;
                     // 转成普通错误,避免任务静默僵死。
+                    // 只有 Windows 的解锁重试分支会重新赋值,其他平台不需要 mut
+                    #[cfg_attr(not(windows), allow(unused_mut))]
                     let mut error = delete_once(&path);
                     // Windows:文件被占用(共享冲突)时,先结束占用进程再重试一次。
                     // 只针对错误码判定,其他错误(路径不存在等)不做解锁动作。
