@@ -99,6 +99,23 @@ jobs:
 
       - run: npm ci
 
+      # 私钥缺失/写错时,tauri 只会抛出 "Missing comment in secret key" 这类
+      # 难以定位的 minisign 错误,并浪费十几分钟打包。这里提前判空并给出指引。
+      - name: Verify updater signing key
+        shell: bash
+        env:
+          KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if [ -z "$KEY" ]; then
+            echo "::error::TAURI_SIGNING_PRIVATE_KEY 为空:请在仓库 Settings → Secrets and variables → Actions 新增该 Secret,值为 .tauri-keys/spaceview 的完整内容。"
+            exit 1
+          fi
+          # 合法私钥是单行 base64;含空白说明粘贴带了换行或多编码了一次
+          if printf '%s' "$KEY" | grep -q '[[:space:]]'; then
+            echo "::error::TAURI_SIGNING_PRIVATE_KEY 含空白或换行:必须是单行 base64 内容,不要二次编码。"
+            exit 1
+          fi
+
       - name: Build bundles, sign artifacts and publish release
         uses: tauri-apps/tauri-action@v1
         env:
