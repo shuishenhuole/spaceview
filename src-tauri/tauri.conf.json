@@ -38,7 +38,7 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDZFOEQzQTA3REMwNjhERDAKUldUUWpRYmNCenFOYmxEaGxBdDdNTGRJcmgrZ3dLNDkzUEdDZ0hkUXRZRGNaNHBRZThpWXlNay8K",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEU4OTQyODBCMDZFODcwRDcKUldUWGNPZ0dDeWlVNlArZ0hPSTF1ck5QSHRYZXZscDl2bFIyU04rR0ZlbHlidzduWkpRa0M0RFQK",
       "endpoints": [
         "https://github.com/shuishenhuole/spaceview/releases/latest/download/latest.json"
       ],
