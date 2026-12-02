@@ -68,9 +68,6 @@ jobs:
           - os: macos-latest
             args: '--target aarch64-apple-darwin'
             target: aarch64
-          - os: macos-latest
-            args: '--target x86_64-apple-darwin'
-            target: x86_64
           - os: ubuntu-latest
             args: ''
             target: x86_64
@@ -85,7 +82,8 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.os == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+          # 只构建 Apple Silicon(macos-latest 默认 arm64);不再交叉编译 Intel 版
+          targets: ${{ matrix.os == 'macos-latest' && 'aarch64-apple-darwin' || '' }}
 
       - uses: Swatinem/rust-cache@v2
         with:
