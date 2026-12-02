@@ -1,6 +1,6 @@
 [package]
 name = "spaceview"
-version = "0.1.0"
+version = "1.1.1"
 description = "SpaceView - a disk space analyzer built with Tauri 2"
 authors = ["shuishenhuole hello@shuishenhuole.cn"]
 edition = "2024"
