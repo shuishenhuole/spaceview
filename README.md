@@ -96,7 +96,7 @@ src-tauri/                        # Rust 后端
 ├── capabilities/default.json     # 插件权限
 └── tauri.conf.json
 
-.github/workflows/tauri.yml       # CI:测试 + 推送 tag 时构建三平台安装包
+.github/workflows/tauri.yml       # CI:非 tag 推送 / PR 跑测试,推送 tag 构建三平台安装包
 ```
 
 ## 前后端通信协议
@@ -146,6 +146,8 @@ npm run tauri build        # 打包桌面应用
 
 cd src-tauri && cargo test # 引擎单元测试(聚合 / TopN / 扩展名 / 删除模型同步 / 取消)
 ```
+
+CI 规则：推送到任意分支或提交 PR 时只跑「测试 + 类型检查 + 前端构建」；只有推送 `v*` tag 才会打包三平台安装包并发布 Release。
 
 ## 自动更新与发布
 
