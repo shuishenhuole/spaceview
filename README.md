@@ -177,7 +177,7 @@ git tag v1.1.2
 git push origin v1.1.2
 ```
 
-推送 `v*` tag 后，CI 会为 Windows / macOS（Intel + Apple Silicon）/ Linux 构建安装包，签名后连同 `latest.json` 一起上传到同名 GitHub Release。请勿把该 Release 改为草稿或删除，否则 `releases/latest/download/latest.json` 将失效，客户端将检查不到更新。
+推送 `v*` tag 后，CI 会为 Windows / macOS（Apple Silicon）/ Linux 构建安装包，签名后连同 `latest.json` 一起上传到同名 GitHub Release。macOS 只发布 arm64 版本，未构建 Intel x86_64 版。请勿把该 Release 改为草稿或删除，否则 `releases/latest/download/latest.json` 将失效，客户端将检查不到更新。
 
 客户端行为：启动约 1.5 秒后静默检查一次；顶栏刷新图标可手动检查。发现新版本时弹窗展示版本号和更新说明，点击「下载并安装」后实时显示进度，完成后自动重启。浏览器 `npm run dev` 预览下没有原生 IPC，会自动跳过更新检查。
 
