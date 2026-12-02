@@ -157,11 +157,16 @@ cd src-tauri && cargo test # 引擎单元测试(聚合 / TopN / 扩展名 / 删�
    - `spaceview`：**私钥**，绝不提交、不外传；丢失后将无法为已安装用户发布更新。
    - `spaceview.pub`：公钥，内容已写入 `src-tauri/tauri.conf.json` 的 `plugins.updater.pubkey`。
 2. 把私钥写入 GitHub 仓库 Secrets（Settings → Secrets and variables → Actions → New repository secret）：
-   - 名称：`TAURI_SIGNING_PRIVATE_KEY`
-   - 值：`spaceview` 文件的完整内容
-   - 本项目生成密钥时未设置密码，因此无需 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`（工作流仍会读取该可选变量，留空即可）。
-   - 也可用 GitHub CLI 在仓库根目录执行：`gh secret set TAURI_SIGNING_PRIVATE_KEY < .tauri-keys/spaceview`
-3. 确认三处版本号一致：`package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`。
+   - 名称：`TAURI_SIGNING_PRIVATE_KEY`，值：`spaceview` 文件的完整内容（单行 base64）。
+   - 名称：`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`，值：生成密钥时输入的密码。
+     - 若密钥是用空密码生成的，**不要创建**这个 Secret（不是填一个空格）。
+     - 当前这份密钥是**带密码**的，必须设置，否则签名会报 `Wrong password for that key`。
+   - 也可用 GitHub CLI 在仓库根目录执行：
+     ```bash
+     gh secret set TAURI_SIGNING_PRIVATE_KEY < .tauri-keys/spaceview
+     gh secret set TAURI_SIGNING_PRIVATE_KEY_PASSWORD   # 交互式输入密码
+     ```
+3. 确认五处版本号一致：`package.json`、`package-lock.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`、`src-tauri/tauri.conf.json`。
 
 **发布流程**
 
@@ -181,9 +186,9 @@ git push origin v1.1.2
 | `incorrect updater private key password: Missing comment in secret key` | `TAURI_SIGNING_PRIVATE_KEY` 实际取到的是空值：Secret 没建在当前仓库、名称拼错，或建成了 Environment secret。用 `gh secret list` 确认名称存在，再用 `gh secret set TAURI_SIGNING_PRIVATE_KEY < .tauri-keys/spaceview` 重设 |
 | `Missing encoded key in secret key` | 把已经是 base64 的私钥又编码了一次。直接粘贴 `spaceview` 文件的原文（单行 base64）即可 |
 | `failed to decode base64 secret key` | Secret 里带了换行或空格（例如 `base64 -w0` 之后又手工折行）。必须是单行、无空白 |
-| `incorrect updater private key password: Wrong password for that key` | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` 被设成了非空值（常见于「留空」时敲了一个空格）。本项目密钥无密码，直接删除该 Secret，让它保持未定义 |
+| `incorrect updater private key password: Wrong password for that key` | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` 与实际密码不匹配：常见于是「留空」时敲了一个空格，或密钥换过但 Secret 没更新。确认密码与生成密钥时输入的一致；空密码密钥则删除该 Secret |
 
-私钥生成时未设密码，`TAURI_SIGNING_PRIVATE_KEY_PASSWORD` **不要创建**（不是填一个空格）。工作流在打包前会先校验私钥是否为空、是否含空白，以及密码 Secret 是否只填了空白字符，避免白跑一次三平台构建。
+工作流在打包前会先判空私钥、检查是否含空白，并用真实私钥跑一次签名自检（约几秒）。密钥与密码不匹配会在这一步直接失败并输出原因，不必白等一轮三平台构建。
 
 ## 许可
 
