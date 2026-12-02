@@ -116,15 +116,22 @@ jobs:
             echo "::error::TAURI_SIGNING_PRIVATE_KEY 含空白或换行:必须是单行 base64 内容,不要二次编码。"
             exit 1
           fi
-          # 本项目密钥是用空密码生成的。若密码 Secret 只填了空白字符(常见于
-          # "不填"却敲了个空格),签名阶段只会报 "Wrong password for that key",
-          # 又要白等一轮完整打包,这里提前拦下。
+          # 密码只填了空白字符(常见于「留空」却敲了空格)单独报,便于定位
           if [ -n "$PASSWORD" ] && [ -z "$(printf '%s' "$PASSWORD" | tr -d '[:space:]')" ]; then
-            echo "::error::TAURI_SIGNING_PRIVATE_KEY_PASSWORD 只含空白字符:本项目密钥无密码,请删除该 Secret(不要留空格),让它保持未定义即可。"
+            echo "::error::TAURI_SIGNING_PRIVATE_KEY_PASSWORD 只含空白字符:应填真实密码,或直接删除该 Secret(不要留空格)。"
             exit 1
           fi
-          if [ -n "$PASSWORD" ]; then
-            echo "::warning::检测到 TAURI_SIGNING_PRIVATE_KEY_PASSWORD 非空;仅当私钥确实设置了密码时才需要它,否则签名会失败。"
+          # 密钥首行恒为 "rsign encrypted secret key"(空密码也一样),无法据此判断
+          # 是否需要密码,因此直接用真实私钥跑一次签名:几秒内即可确认私钥与密码是否匹配,
+          # 不必等 7 分钟打包完才在签名环节失败。
+          mkdir -p "$RUNNER_TEMP/sigcheck"
+          echo spaceview > "$RUNNER_TEMP/sigcheck/probe.txt"
+          # tauri CLI 识别的是 TAURI_SIGNING_PRIVATE_KEY(_PASSWORD),这里显式导出
+          export TAURI_SIGNING_PRIVATE_KEY="$KEY"
+          export TAURI_SIGNING_PRIVATE_KEY_PASSWORD="$PASSWORD"
+          if ! npx tauri signer sign "$RUNNER_TEMP/sigcheck/probe.txt" >/dev/null 2>"$RUNNER_TEMP/sigcheck/err.txt"; then
+            echo "::error::签名自检失败(私钥与密码不匹配):$(tr '\n' ' ' < "$RUNNER_TEMP/sigcheck/err.txt" | tail -c 300)"
+            exit 1
           fi
 
       - name: Build bundles, sign artifacts and publish release
