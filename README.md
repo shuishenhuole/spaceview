@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | 界面 | eframe / egui 0.36 即时模式 | Vue 3 + TypeScript + [shadcn-vue](https://www.shadcn-vue.com/) |
 | 样式 | egui 内置 Visuals + DWM API | Tailwind CSS v4（工具类） + Less（主题变量 / 动画 / 全局样式） |
-| 扫描引擎 | `engine/scanner.rs`（jwalk） | 保留，去掉 egui 依赖，改由 Tauri command 驱动 |
+| 扫描引擎 | `engine/scanner.rs`（jwalk） | 重写为 `metawalk.rs` + `scanner.rs`：只读目录枚举元数据，不逐文件 stat |
 | 目录树 / 删除 | `engine/tree.rs`、`deleter.rs` | 保留，结果模型仍在 Rust 侧同步 |
 | Treemap 布局 | `engine/treemap.rs`（egui `Rect`） | 移植为纯 TS 算法 `src/lib/treemap.ts`，前端渲染 |
 | 线程通信 | `std::sync::mpsc` | Tauri 事件 `scan://*` / `delete://*` |
@@ -57,7 +57,8 @@ src-tauri/                        # Rust 后端
 │   ├── state.rs                  # 共享状态(取消/暂停标志、扫描结果、epoch)
 │   └── engine/
 │       ├── mod.rs
-│       ├── scanner.rs            # jwalk 并行遍历、每秒部分快照、TopN/扩展名
+│       ├── scanner.rs            # 扫描编排:建树、聚合、快照、TopN/扩展名统计
+│       ├── metawalk.rs           # 元数据遍历:并行枚举目录，只读枚举自带的大小/类型
 │       ├── tree.rs               # 目录 Arena、聚合、删除后模型同步
 │       ├── deleter.rs            # trash 后台删除
 │       └── dto.rs                # 内存结构 → 前端 DTO(camelCase)
@@ -92,7 +93,7 @@ src-tauri/                        # Rust 后端
 
 ## 功能特性
 
-- **并行扫描**：jwalk 多线程目录遍历；扫描期间每秒推送快照，三个视图实时展示已扫描内容
+- **元数据扫描**：并行枚举目录，只读枚举结果自带的大小 / 类型，不再逐文件 `stat`（Windows 上是额外一次 `CreateFile`）。实测 `C:\Program Files`（27 万文件 / 94 GB）由 17s 降到 3.4s，约 5～9 倍；扫描期间定时推送快照，三个视图实时展示已扫描内容
 - **暂停 / 继续 / 取消**：暂停时耗时、速度等统计数字冻结不动
 - **大文件 TopN**：按大小 / 名称排序，支持 ↑↓ 光标、空格勾选、Ctrl/Cmd+A 全选、Shift 范围选择
 - **按类型统计**：按扩展名聚合大小与数量
