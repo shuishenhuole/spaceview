@@ -16,51 +16,65 @@ export type LayoutResult<T> = [T, number, Rect];
 
 /** 对 items(标识 + 权重)在 rect 内做 squarified 布局,权重 <= 0 的项被丢弃 */
 export function squarify<T>(items: Array<Weighted<T>>, rect: Rect): Array<LayoutResult<T>> {
-  const sorted = items
-    .filter(([, s]) => s > 0)
-    .slice()
-    .sort((a, b) => b[1] - a[1]);
+  const sorted = items.filter(([, s]) => s > 0).sort((a, b) => b[1] - a[1]);
   if (!sorted.length) return [];
   const out: Array<LayoutResult<T>> = [];
-  layout(sorted, rect, out);
+  layout(sorted, 0, sorted.length, rect, out);
   return out;
 }
 
-function layout<T>(items: Array<Weighted<T>>, rect: Rect, out: Array<LayoutResult<T>>): void {
-  if (!items.length || rect.w <= 0.5 || rect.h <= 0.5) {
-    if (items.length) out.push([items[0][0], items[0][1], rect]);
+/** 用 [start, end) 区间代替反复 items.slice():
+ *  原实现每试一个候选行都要 slice 一次再扫描求 min/max,
+ *  160 个块每次快照会产生上万次临时数组分配。 */
+function layout<T>(
+  items: Array<Weighted<T>>,
+  start: number,
+  end: number,
+  rect: Rect,
+  out: Array<LayoutResult<T>>,
+): void {
+  if (start >= end || rect.w <= 0.5 || rect.h <= 0.5) {
+    if (start < end) out.push([items[start][0], items[start][1], rect]);
     return;
   }
-  const total = items.reduce((s, [, v]) => s + v, 0);
+  let total = 0;
+  for (let i = start; i < end; i++) total += items[i][1];
   if (total === 0) return;
 
   const px2 = (rect.w * rect.h) / total;
   const horizontal = rect.h <= rect.w;
   const shorter = (horizontal ? rect.h : rect.w) as number;
+  const s2 = shorter * shorter;
 
-  // 贪心成行:逐行加入项,直到最差纵横比变差
+  // 贪心成行:滚动维护 min/max,等价替代对候选行重新扫描
   let rowLen = 0;
   let rowSum = 0;
+  let rowMin = Number.POSITIVE_INFINITY;
+  let rowMax = 0;
   let bestWorst = Number.POSITIVE_INFINITY;
-  for (let i = 0; i < items.length; i++) {
-    const trial = rowSum + items[i][1];
-    if (i > 0) {
-      const w = worstRatio(items.slice(0, i + 1), shorter * shorter, trial);
+  for (let i = start; i < end; i++) {
+    const s = items[i][1];
+    const trial = rowSum + s;
+    if (i > start) {
+      const w = worstRatio(Math.max(rowMax, s), Math.min(rowMin, s), trial, s2);
       if (w > bestWorst) break;
       bestWorst = w;
     }
-    rowLen = i + 1;
+    rowLen = i - start + 1;
     rowSum = trial;
+    if (s < rowMin) rowMin = s;
+    if (s > rowMax) rowMax = s;
   }
   if (rowLen === 0) {
     rowLen = 1;
-    rowSum = items[0][1];
+    rowSum = items[start][1];
+    rowMin = rowMax = rowSum;
   }
 
   const thickness = Math.max(0.0001, (rowSum * px2) / shorter);
   let cursor = 0;
   for (let i = 0; i < rowLen; i++) {
-    const [key, size] = items[i];
+    const [key, size] = items[start + i];
     const extent = (size * px2) / thickness;
     const r: Rect = horizontal
       ? { x: rect.x, y: rect.y + cursor, w: thickness, h: extent }
@@ -72,16 +86,11 @@ function layout<T>(items: Array<Weighted<T>>, rect: Rect, out: Array<LayoutResul
   const rest: Rect = horizontal
     ? { x: rect.x + thickness, y: rect.y, w: Math.max(0, rect.w - thickness), h: rect.h }
     : { x: rect.x, y: rect.y + thickness, w: rect.w, h: Math.max(0, rect.h - thickness) };
-  layout(items.slice(rowLen), rest, out);
+  layout(items, start + rowLen, end, rest, out);
 }
 
-function worstRatio<T>(items: Array<Weighted<T>>, s2: number, rowSum: number): number {
-  let mx = 1;
-  let mn = Number.POSITIVE_INFINITY;
-  for (const [, s] of items) {
-    if (s > mx) mx = s;
-    if (s < mn) mn = s;
-  }
+/** 已知候选行最大/最小值时,O(1) 求最差纵横比 */
+function worstRatio(mx: number, mn: number, rowSum: number, s2: number): number {
   const sum2 = rowSum * rowSum;
   if (sum2 <= 0 || s2 <= 0 || !Number.isFinite(mn) || mn <= 0) return Number.POSITIVE_INFINITY;
   return Math.max((s2 * mx) / sum2, sum2 / (s2 * mn));
@@ -165,10 +174,19 @@ export function blockColor(index: number, kind: BlockKind, dark: boolean): strin
   return `rgb(${r}, ${g}, ${b})`;
 }
 
+/** 色板只有十几种,缓存"底色→文字色",避免每次快照每个块都跑一次正则 */
+const textColorCache = new Map<string, string>();
+
 /** 依据底色亮度选择文字颜色 */
 export function blockTextColor(rgb: string): string {
+  const cached = textColorCache.get(rgb);
+  if (cached !== undefined) return cached;
   const m = rgb.match(/(\d+),\s*(\d+),\s*(\d+)/);
-  if (!m) return "#111827";
-  const lum = 0.2126 * Number(m[1]) + 0.7152 * Number(m[2]) + 0.0722 * Number(m[3]);
-  return lum > 140 ? "#1b2130" : "#f8fafc";
+  let result = "#111827";
+  if (m) {
+    const lum = 0.2126 * Number(m[1]) + 0.7152 * Number(m[2]) + 0.0722 * Number(m[3]);
+    result = lum > 140 ? "#1b2130" : "#f8fafc";
+  }
+  textColorCache.set(rgb, result);
+  return result;
 }

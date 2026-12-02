@@ -43,13 +43,7 @@ import {
   togglePause,
 } from "@/composables/scanSession";
 import { setMessage } from "@/composables/useToast";
-import type {
-  FileHit,
-  RowAction,
-  ScanResult,
-  SortBy,
-  TabKey,
-} from "@/types";
+import type { FileHit, RowAction, SortBy, TabKey } from "@/types";
 
 import ConfirmDelete from "@/components/ConfirmDelete.vue";
 import DirectoryTree from "@/components/DirectoryTree.vue";
@@ -84,25 +78,26 @@ const confirmOpen = ref(false);
 const shellRef = ref<HTMLElement | null>(null);
 
 // ---------- 派生数据 ----------
-/** 大文件列表:过滤 + 排序 + 渲染上限(与后端 TopN 降序口径一致) */
-function filterFiles(res: ScanResult, limit: number): FileHit[] {
+/** 一次遍历同时算出"匹配总数"与"可渲染行":
+ *  原来 visibleFiles / matchedCount 各自 filter 一遍 topFiles,
+ *  每次快照都要对上万条路径做两轮小写匹配。 */
+const fileView = computed<{ rows: FileHit[]; matched: number }>(() => {
+  const res = result.value;
+  if (!res) return { rows: [], matched: 0 };
   const needle = filterText.value.trim().toLowerCase();
-  const rows = res.topFiles.filter(
-    (h) =>
-      !deletedSet.value.has(h.path) &&
-      h.size >= minBytes.value &&
-      (!needle || h.path.toLowerCase().includes(needle)),
-  );
-  if (sortBy.value === "name") rows.sort((a, b) => a.path.localeCompare(b.path));
-  return rows.slice(0, limit);
-}
-
-const visibleFiles = computed<FileHit[]>(() =>
-  result.value ? filterFiles(result.value, RENDER_LIMIT) : [],
-);
-const matchedCount = computed(() =>
-  result.value ? filterFiles(result.value, Number.MAX_SAFE_INTEGER).length : 0,
-);
+  const deleted = deletedSet.value;
+  const matched: FileHit[] = [];
+  for (const h of res.topFiles) {
+    if (deleted.has(h.path) || h.size < minBytes.value) continue;
+    if (needle && !h.path.toLowerCase().includes(needle)) continue;
+    matched.push(h);
+  }
+  // 后端已按大小降序;仅按名称排序时需要全量重排,保持原有的"名字最靠前 1000 条"语义
+  if (sortBy.value === "name") matched.sort((a, b) => a.path.localeCompare(b.path));
+  return { rows: matched.slice(0, RENDER_LIMIT), matched: matched.length };
+});
+const visibleFiles = computed<FileHit[]>(() => fileView.value.rows);
+const matchedCount = computed(() => fileView.value.matched);
 
 // ---------- 行为 ----------
 /** 页面级入口:重置本地 UI(下钻栈/焦点/确认框)后委托会话层开始扫描 */

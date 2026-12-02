@@ -30,8 +30,10 @@ const emit = defineEmits<{
 
 const listEl = ref<HTMLElement | null>(null);
 
+/** 勾选集只建一次;渲染 1000 行时避免每行做一次 O(n) 的 includes */
+const selectedSet = computed(() => new Set(props.selected));
 const allSelected = computed(
-  () => props.rows.length > 0 && props.rows.every((h) => props.selected.includes(h.path)),
+  () => props.rows.length > 0 && props.rows.every((h) => selectedSet.value.has(h.path)),
 );
 
 function toggle(path: string, on: boolean): void {
@@ -125,15 +127,15 @@ watch(
           :data-row="i"
           class="selectable-row flex cursor-pointer items-center gap-2 rounded-md px-2 py-1"
           :class="{
-            'bg-primary/10 ring-1 ring-brand/30': props.selected.includes(hit.path),
-            'bg-accent': props.focusRow === i && !props.selected.includes(hit.path),
+            'bg-primary/10 ring-1 ring-brand/30': selectedSet.has(hit.path),
+            'bg-accent': props.focusRow === i && !selectedSet.has(hit.path),
           }"
           :title="hit.path"
           @click="onRowClick($event, i)"
           @dblclick="emit('action', { type: 'reveal', path: hit.path, isDir: false })"
         >
           <Checkbox
-            :model-value="props.selected.includes(hit.path)"
+            :model-value="selectedSet.has(hit.path)"
             @click.stop
             @update:model-value="(v) => toggle(hit.path, v === true)"
           />
