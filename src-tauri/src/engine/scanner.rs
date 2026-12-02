@@ -26,12 +26,14 @@ pub const TOP_N_LIMIT: usize = 10_000;
 const DENIED_SAMPLES: usize = 200;
 /// 前端交互节流:进度每 500ms 推一次(原 200ms 过于频繁,IPC 会拖慢遍历)。
 const TICK_INTERVAL: Duration = Duration::from_millis(500);
-/// 部分快照更重(整棵树的克隆 + 聚合 + 序列化),保持 1s 一次;
+/// 部分快照更重(整棵树的克隆 + 聚合 + 序列化),基础间隔放宽到 1.2s;
 /// 与 500ms 的进度 tick 共用同一个调度点,避免额外计时器检查。
-const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(1000);
+const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(1200);
+/// 快照退避上限:即便单次构建很贵,也别让实时预览长时间停在旧数据上。
+const MAX_SNAPSHOT_GAP: Duration = Duration::from_secs(8);
 /// 快照里只带前端首屏能渲染的前 N 条大文件(前端 RENDER_LIMIT=1000),
 /// 避免每秒克隆上万个 PathBuf、无谓加大 IPC 负载。
-const SNAPSHOT_TOP_LIMIT: usize = 1_500;
+const SNAPSHOT_TOP_LIMIT: usize = 1_000;
 
 /// 一个大文件命中记录
 #[derive(Clone)]
@@ -179,25 +181,28 @@ fn build_partial(
     files: u64,
     bytes: u64,
 ) -> ScanResult {
-    let mut top_files: Vec<FileHit> = top
-        .clone()
-        .into_vec()
+    // 先按大小选出前 N 个引用(不克隆 PathBuf),再只为这 N 条生成快照记录。
+    // 原实现 clone 整个 1 万条堆再排序,每次快照都要多做 9000 次路径分配。
+    let mut ranked: Vec<(u64, &PathBuf)> = top.iter().map(|(Reverse(s), p)| (*s, p)).collect();
+    if ranked.len() > SNAPSHOT_TOP_LIMIT {
+        ranked.select_nth_unstable_by(SNAPSHOT_TOP_LIMIT, |a, b| b.0.cmp(&a.0));
+        ranked.truncate(SNAPSHOT_TOP_LIMIT);
+    }
+    let mut top_files: Vec<FileHit> = ranked
         .into_iter()
-        .map(|(Reverse(size), path)| {
+        .map(|(size, path)| {
             let dir_idx = node_map
                 .get(path.parent().unwrap_or(Path::new("")))
                 .copied()
                 .unwrap_or(ROOT);
             FileHit {
-                path,
+                path: path.clone(),
                 size,
                 dir_idx,
             }
         })
         .collect();
     top_files.sort_unstable_by(|a, b| b.size.cmp(&a.size));
-    // 快照只用于实时预览,截断到前端渲染上限附近即可(终值仍是完整 TopN)
-    top_files.truncate(SNAPSHOT_TOP_LIMIT);
 
     let mut ext_stats: Vec<ExtStat> = exts
         .iter()
@@ -264,11 +269,15 @@ fn run<F: FnMut(ScanEvent)>(
         return Err(format!("路径不存在或不是目录: {}", root.display()));
     }
 
-    let denied: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    let denied: Mutex<Vec<PathBuf>> = Mutex::new(Vec::with_capacity(DENIED_SAMPLES));
     let mut tree = Tree::new(root.clone());
-    let mut node_map: HashMap<PathBuf, u32> = HashMap::new();
-    let mut top: BinaryHeap<(Reverse<u64>, PathBuf)> = BinaryHeap::new();
-    let mut exts: HashMap<String, (u64, u64)> = HashMap::new();
+    // 预分配常用容量:全盘扫描时这两个表会增长到数十万项,
+    // 从零开始扩容会在热循环里产生大量无意义的搬迁。
+    let mut node_map: HashMap<PathBuf, u32> = HashMap::with_capacity(4096);
+    let mut top: BinaryHeap<(Reverse<u64>, PathBuf)> = BinaryHeap::with_capacity(1024);
+    let mut exts: HashMap<String, (u64, u64)> = HashMap::with_capacity(256);
+    // 扩展名小写化的复用缓冲:只有遇到新扩展名时才分配 String。
+    let mut ext_buf = String::with_capacity(24);
     let mut last_parent: Option<(PathBuf, u32)> = None;
 
     let mut dirs: u64 = 0;
@@ -280,7 +289,8 @@ fn run<F: FnMut(ScanEvent)>(
     // 快照自适应间隔:构建一次快照(克隆整棵树 + TopN)的耗时随扫描规模增长,
     // 若仍按固定 1s 推送,超大目录(如整个 C:)下快照线程会长期满载,
     // 序列化/JSON 解析会把 WebView 主线程压死(表现为界面卡住、按钮点不动)。
-    // 因此下一次快照至少间隔「基础间隔」与「上次构建耗时 × 8」中的较大者。
+    // 因此下一次快照至少间隔「基础间隔」与「上次构建耗时 × 12」中的较大者,
+    // 并设 8s 上限,防止超大目录把实时预览冻住太久。
     let mut snap_gap = SNAPSHOT_INTERVAL;
 
     let denied_ref = &denied;
@@ -326,7 +336,11 @@ fn run<F: FnMut(ScanEvent)>(
         match entry_result {
             Ok(entry) => {
                 let path = entry.path();
-                cur = path.to_string_lossy().into_owned();
+                // 原来每个文件都做一次 PathBuf→String 分配,百万级文件下纯属浪费。
+                // 只在进度即将推送时取当前路径;紧随其后的 tick 会用它。
+                if last_tick.elapsed() >= TICK_INTERVAL {
+                    cur = path.to_string_lossy().into_owned();
+                }
                 if entry.file_type().is_dir() {
                     dirs += 1;
                     // 根目录节点在 Tree::new 中已建好(idx 0),直接复用
@@ -373,14 +387,24 @@ fn run<F: FnMut(ScanEvent)>(
                         }
                     }
 
-                    let ext = path
-                        .extension()
-                        .map(|e| e.to_string_lossy().to_lowercase())
+                    // 复用缓冲构造小写扩展名键:已存在的扩展名零分配,
+                    // 避免原先每个文件都 to_string_lossy().to_lowercase() 出临时 String。
+                    ext_buf.clear();
+                    match path.extension() {
+                        Some(e) => {
+                            for ch in e.to_string_lossy().chars() {
+                                ext_buf.extend(ch.to_lowercase());
+                            }
+                        }
                         // 固定字面量作为统计键,展示层再翻译,避免语言切换破坏键匹配
-                        .unwrap_or_else(|| "(无扩展名)".to_string());
-                    let e = exts.entry(ext).or_insert((0, 0));
-                    e.0 += 1;
-                    e.1 += len;
+                        None => ext_buf.push_str("(无扩展名)"),
+                    }
+                    if let Some(e) = exts.get_mut(ext_buf.as_str()) {
+                        e.0 += 1;
+                        e.1 += len;
+                    } else {
+                        exts.insert(ext_buf.clone(), (1, len));
+                    }
                 }
             }
             Err(err) => {
@@ -411,12 +435,8 @@ fn run<F: FnMut(ScanEvent)>(
                 let build_start = Instant::now();
                 let snapshot = build_partial(&tree, &top, &exts, &node_map, &denied, files, bytes);
                 // 按本次构建耗时退避,给扫描主循环和 UI 留出余量
-                let cost = build_start.elapsed().saturating_mul(8);
-                snap_gap = if cost > SNAPSHOT_INTERVAL {
-                    cost
-                } else {
-                    SNAPSHOT_INTERVAL
-                };
+                let cost = build_start.elapsed().saturating_mul(12);
+                snap_gap = cost.clamp(SNAPSHOT_INTERVAL, MAX_SNAPSHOT_GAP);
                 emit(ScanEvent::Snapshot(Box::new(snapshot)));
             }
         }
