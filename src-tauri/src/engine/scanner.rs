@@ -1,16 +1,19 @@
-//! 后台扫描引擎:用 jwalk 并行遍历目录树,构建目录节点 Arena,
+//! 后台扫描引擎:并行枚举目录元数据,构建目录节点 Arena,
 //! 同时统计 TopN 大文件与扩展名占比。
 //!
 //! 与 UI 完全解耦:进度 / 每秒部分快照 / 完成结果通过 `on_event` 回调上报,
 //! 由上层(Tauri commands)转成事件推给前端。
 //!
 //! 设计要点:
+//! - 遍历走 `metawalk`:只用目录枚举自带的元数据(名字/大小/类型),
+//!   不再对每个文件 `stat` 一次,这是全盘扫描快慢的分水岭
 //! - 只为目录建立节点,文件只累加到直接父目录,最后做一次逆序自底向上聚合
 //!   (父节点总是先于子节点入 Arena,因此逆序遍历即可完成聚合)
+//! - 目录索引由消费线程分配并随任务下发,省掉「全路径 → 节点索引」的哈希表
 //! - AccessDenied 等错误条目被收集为 denied 样本,不中断整体扫描
-//! - 取消通过外部 Arc<AtomicBool>,主循环每收到一个条目检查一次
-//! - macOS 特殊处理:根扫描跳过 APFS 数据卷的重复挂载点,文件按实际占用计
-//!   (st_blocks)而非逻辑长度,避免稀疏/压缩/克隆文件把总量撑大
+//! - 取消通过外部 Arc<AtomicBool>,消费循环每 50ms 感知一次
+//! - macOS 特殊处理:文件按实际占用计(st_blocks)而非逻辑长度,
+//!   避免稀疏/压缩/克隆文件把总量撑大
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
@@ -20,7 +23,11 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::engine::tree::{DirNode, Tree, ROOT};
+use super::metawalk::{MAX_EXT_LEN, MetaWalker, default_workers};
+
+/// 文件大小口径与平台相关(macOS 用块数),测试与外部模块沿用旧入口
+pub use super::metawalk::file_disk_size;
+use crate::engine::tree::{DirNode, ROOT, Tree};
 
 pub const TOP_N_LIMIT: usize = 10_000;
 const DENIED_SAMPLES: usize = 200;
@@ -121,10 +128,7 @@ impl ScanResult {
         self.total_files = self.total_files.saturating_sub(file_count);
 
         // 2) 目录删除:剩余路径按路径找节点(一次全树遍历只建所需索引)
-        let dir_paths: Vec<&PathBuf> = deleted
-            .iter()
-            .filter(|p| !hit_paths.contains(*p))
-            .collect();
+        let dir_paths: Vec<&PathBuf> = deleted.iter().filter(|p| !hit_paths.contains(*p)).collect();
         if dir_paths.is_empty() {
             return;
         }
@@ -170,36 +174,35 @@ fn aggregate_snapshot(src: &Tree) -> Tree {
     c
 }
 
+/// TopN 堆元素:`(反向大小, 目录索引, 完整路径)`
+type TopEntry = (Reverse<u64>, u32, PathBuf);
+
 /// 从当前 TopN 堆与扩展名表构建部分结果(不消耗主数据结构)
 #[allow(clippy::type_complexity)]
 fn build_partial(
     tree: &Tree,
-    top: &BinaryHeap<(Reverse<u64>, PathBuf)>,
+    top: &BinaryHeap<TopEntry>,
     exts: &HashMap<String, (u64, u64)>,
-    node_map: &HashMap<PathBuf, u32>,
     denied: &Mutex<Vec<PathBuf>>,
     files: u64,
     bytes: u64,
 ) -> ScanResult {
     // 先按大小选出前 N 个引用(不克隆 PathBuf),再只为这 N 条生成快照记录。
     // 原实现 clone 整个 1 万条堆再排序,每次快照都要多做 9000 次路径分配。
-    let mut ranked: Vec<(u64, &PathBuf)> = top.iter().map(|(Reverse(s), p)| (*s, p)).collect();
+    let mut ranked: Vec<(u64, u32, &PathBuf)> = top
+        .iter()
+        .map(|(Reverse(s), idx, path)| (*s, *idx, path))
+        .collect();
     if ranked.len() > SNAPSHOT_TOP_LIMIT {
         ranked.select_nth_unstable_by(SNAPSHOT_TOP_LIMIT, |a, b| b.0.cmp(&a.0));
         ranked.truncate(SNAPSHOT_TOP_LIMIT);
     }
     let mut top_files: Vec<FileHit> = ranked
         .into_iter()
-        .map(|(size, path)| {
-            let dir_idx = node_map
-                .get(path.parent().unwrap_or(Path::new("")))
-                .copied()
-                .unwrap_or(ROOT);
-            FileHit {
-                path: path.clone(),
-                size,
-                dir_idx,
-            }
+        .map(|(size, dir_idx, path)| FileHit {
+            path: path.clone(),
+            size,
+            dir_idx,
         })
         .collect();
     top_files.sort_unstable_by(|a, b| b.size.cmp(&a.size));
@@ -218,15 +221,15 @@ fn build_partial(
         tree: aggregate_snapshot(tree),
         top_files,
         ext_stats,
-        denied: denied.lock().unwrap().clone(),
+        denied: denied.lock().unwrap_or_else(|p| p.into_inner()).clone(),
         total_files: files,
         total_bytes: bytes,
     }
 }
 
 /// 启动一次扫描(同步运行,应在工作线程中调用)。
-/// cancel 置 true 后扫描在下一条目处中止;paused 置 true 时暂停消费
-/// (jwalk 内部队列写满后自然停止推进)。
+/// cancel 置 true 后扫描在 50ms 内中止;paused 置 true 时暂停消费批次,
+/// worker 把有界通道写满后自然停止推进。
 pub fn run_scan<F: FnMut(ScanEvent)>(
     root: PathBuf,
     cancel: Arc<AtomicBool>,
@@ -234,29 +237,6 @@ pub fn run_scan<F: FnMut(ScanEvent)>(
     on_event: F,
 ) -> Result<(), String> {
     run(root, cancel, paused, on_event)
-}
-
-/// 单个文件计入磁盘用量的字节数。
-/// macOS 的 APFS 上逻辑长度(len)与实际占用可能相差极大(稀疏文件如 Docker.raw、
-/// 压缩文件、克隆文件),按 st_blocks 统计才与 Finder"占用"/du 口径一致;
-/// 其他平台沿用逻辑长度。
-#[cfg(target_os = "macos")]
-pub fn file_disk_size(meta: &std::fs::Metadata) -> u64 {
-    use std::os::unix::fs::MetadataExt;
-    meta.blocks().saturating_mul(512)
-}
-
-#[cfg(not(target_os = "macos"))]
-pub fn file_disk_size(meta: &std::fs::Metadata) -> u64 {
-    meta.len()
-}
-
-/// 根目录扫描时需要整棵剪掉的重复挂载/外挂卷。
-#[cfg(target_os = "macos")]
-fn is_duplicate_mount(path: &Path, root: &Path) -> bool {
-    root == Path::new("/")
-        && (path == Path::new("/System/Volumes/Data")
-            || (path != Path::new("/Volumes") && path.starts_with("/Volumes")))
 }
 
 fn run<F: FnMut(ScanEvent)>(
@@ -271,16 +251,18 @@ fn run<F: FnMut(ScanEvent)>(
 
     let denied: Mutex<Vec<PathBuf>> = Mutex::new(Vec::with_capacity(DENIED_SAMPLES));
     let mut tree = Tree::new(root.clone());
-    // 预分配常用容量:全盘扫描时这两个表会增长到数十万项,
-    // 从零开始扩容会在热循环里产生大量无意义的搬迁。
-    let mut node_map: HashMap<PathBuf, u32> = HashMap::with_capacity(4096);
-    let mut top: BinaryHeap<(Reverse<u64>, PathBuf)> = BinaryHeap::with_capacity(1024);
+    // TopN 堆直接带目录索引:不再需要「全路径 → 节点索引」的哈希表,
+    // 省掉数十万次 PathBuf 哈希与常驻内存。
+    let mut top: BinaryHeap<TopEntry> = BinaryHeap::with_capacity(1024);
     let mut exts: HashMap<String, (u64, u64)> = HashMap::with_capacity(256);
     // 扩展名小写化的复用缓冲:只有遇到新扩展名时才分配 String。
-    let mut ext_buf = String::with_capacity(24);
-    let mut last_parent: Option<(PathBuf, u32)> = None;
+    let mut ext_buf = String::with_capacity(MAX_EXT_LEN + 4);
 
-    let mut dirs: u64 = 0;
+    let mut walker = MetaWalker::new(root.clone(), ROOT, Arc::clone(&cancel), default_workers());
+    // 本轮新发现的子目录,攒成一批统一下发,避免逐条加锁唤醒
+    let mut new_jobs: Vec<(u32, PathBuf)> = Vec::with_capacity(64);
+
+    let mut dirs: u64 = 1; // 根目录本身
     let mut files: u64 = 0;
     let mut bytes: u64 = 0;
     let mut cur = String::new();
@@ -293,39 +275,8 @@ fn run<F: FnMut(ScanEvent)>(
     // 并设 8s 上限,防止超大目录把实时预览冻住太久。
     let mut snap_gap = SNAPSHOT_INTERVAL;
 
-    let denied_ref = &denied;
-    #[cfg(target_os = "macos")]
-    let skip_root = root.clone();
-    let walk = jwalk::WalkDirGeneric::<((), Option<u64>)>::new(&root)
-        .skip_hidden(false)
-        .follow_links(false)
-        .parallelism(jwalk::Parallelism::RayonNewPool(
-            std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4)
-                .min(16),
-        ))
-        .process_read_dir(move |_depth, _path, _parent_state, entries| {
-            // 必须在遍历前从 read_dir 结果中移除,才能阻止 jwalk 继续下钻
-            #[cfg(target_os = "macos")]
-            entries.retain(|entry| match entry {
-                Ok(e) => !is_duplicate_mount(&e.path(), &skip_root),
-                Err(_) => true,
-            });
-            for entry in entries.iter_mut().flatten() {
-                if !entry.file_type().is_dir() {
-                    entry.client_state = entry.metadata().map(|m| file_disk_size(&m)).ok();
-                }
-            }
-            let _ = denied_ref; // 错误统一在主流中收集
-        });
-
-    for entry_result in walk {
-        if cancel.load(Ordering::Relaxed) {
-            emit(ScanEvent::Cancelled);
-            return Ok(());
-        }
-        // 暂停:挂起主循环消费,期间仍响应取消;恢复后从断点继续
+    loop {
+        // 暂停:不再消费批次,有界通道写满后 worker 自然停下,CPU 与磁盘一起让路
         while paused.load(Ordering::Relaxed) {
             if cancel.load(Ordering::Relaxed) {
                 emit(ScanEvent::Cancelled);
@@ -333,95 +284,108 @@ fn run<F: FnMut(ScanEvent)>(
             }
             thread::sleep(Duration::from_millis(100));
         }
-        match entry_result {
-            Ok(entry) => {
-                let path = entry.path();
-                // 原来每个文件都做一次 PathBuf→String 分配,百万级文件下纯属浪费。
-                // 只在进度即将推送时取当前路径;紧随其后的 tick 会用它。
-                if last_tick.elapsed() >= TICK_INTERVAL {
-                    cur = path.to_string_lossy().into_owned();
+
+        let Some(item) = walker.next_batch() else {
+            // None 有两种来源:全部目录处理完毕,或被取消。
+            // 取消时 next_batch 会主动返回,不依赖 worker 是否还在跑。
+            if cancel.load(Ordering::Relaxed) {
+                emit(ScanEvent::Cancelled);
+                return Ok(());
+            }
+            break;
+        };
+
+        let batch = match item {
+            Ok(batch) => batch,
+            Err(err) => {
+                // 打不开的目录(权限/占用/坏扇区):标记并记样本,不影响其他分支
+                if let Some(node) = tree.nodes.get_mut(err.dir_idx as usize) {
+                    node.denied = true;
                 }
-                if entry.file_type().is_dir() {
-                    dirs += 1;
-                    // 根目录节点在 Tree::new 中已建好(idx 0),直接复用
-                    if path == root {
-                        node_map.insert(path, ROOT);
-                        continue;
-                    }
-                    let parent = node_map.get(path.parent().unwrap_or(Path::new(""))).copied();
-                    let idx = tree.push_node(DirNode {
-                        parent,
-                        name: dir_display_name(&path, &root),
-                        size: 0,
-                        file_count: 0,
-                        children: Vec::new(),
-                        denied: false,
-                        deleted: false,
-                    });
-                    if let Some(p) = parent {
-                        tree.nodes[p as usize].children.push(idx);
-                    }
-                    node_map.insert(path, idx);
-                } else if let Some(len) = entry.client_state {
-                    files += 1;
-                    bytes += len;
-                    let dir = path.parent().unwrap_or(Path::new(""));
-                    let dir_idx = match &last_parent {
-                        Some((p, i)) if p == dir => *i,
-                        _ => {
-                            let i = node_map.get(dir).copied().unwrap_or(ROOT);
-                            last_parent = Some((dir.to_path_buf(), i));
-                            i
-                        }
-                    };
-                    let node = &mut tree.nodes[dir_idx as usize];
-                    node.size += len;
-                    node.file_count += 1;
+                let mut d = denied.lock().unwrap_or_else(|p| p.into_inner());
+                if d.len() < DENIED_SAMPLES {
+                    d.push(err.path);
+                }
+                continue;
+            }
+        };
 
-                    if top.len() < TOP_N_LIMIT {
-                        top.push((Reverse(len), path.clone()));
-                    } else if let Some((Reverse(min), _)) = top.peek() {
-                        if &len > min {
-                            top.pop();
-                            top.push((Reverse(len), path.clone()));
-                        }
-                    }
+        let dir_idx = batch.dir_idx;
+        let dir_path = batch.dir_path;
+        // 进度里的"当前路径"只在真的要推送时才转换,避免每条目录一次字符串分配
+        if last_tick.elapsed() >= TICK_INTERVAL {
+            cur = dir_path.to_string_lossy().into_owned();
+        }
 
-                    // 复用缓冲构造小写扩展名键:已存在的扩展名零分配,
-                    // 避免原先每个文件都 to_string_lossy().to_lowercase() 出临时 String。
-                    ext_buf.clear();
-                    match path.extension() {
-                        Some(e) => {
-                            for ch in e.to_string_lossy().chars() {
-                                ext_buf.extend(ch.to_lowercase());
-                            }
-                        }
-                        // 固定字面量作为统计键,展示层再翻译,避免语言切换破坏键匹配
-                        None => ext_buf.push_str("(无扩展名)"),
-                    }
-                    if let Some(e) = exts.get_mut(ext_buf.as_str()) {
-                        e.0 += 1;
-                        e.1 += len;
-                    } else {
-                        exts.insert(ext_buf.clone(), (1, len));
-                    }
+        for e in batch.entries {
+            if e.is_dir {
+                let Some(name) = e.name else { continue };
+                // 根目录节点在 Tree::new 中已建好(idx 0),子目录按到达顺序追加,
+                // 因此父索引必然小于子索引,结束时逆序聚合即可
+                let idx = tree.push_node(DirNode {
+                    parent: Some(dir_idx),
+                    name: name.to_string_lossy().into_owned(),
+                    size: 0,
+                    file_count: 0,
+                    children: Vec::new(),
+                    denied: false,
+                    deleted: false,
+                });
+                tree.nodes[dir_idx as usize].children.push(idx);
+                dirs += 1;
+                new_jobs.push((idx, dir_path.join(&name)));
+                continue;
+            }
+
+            // 文件:大小、计数、扩展名、TopN 四件事一次处理完
+            files += 1;
+            bytes += e.size;
+            {
+                let node = &mut tree.nodes[dir_idx as usize];
+                node.size += e.size;
+                node.file_count += 1;
+            }
+
+            e.write_ext_key(&mut ext_buf);
+            match exts.get_mut(ext_buf.as_str()) {
+                Some(stat) => {
+                    stat.0 += 1;
+                    stat.1 += e.size;
+                }
+                None => {
+                    exts.insert(ext_buf.clone(), (1, e.size));
                 }
             }
-            Err(err) => {
-                if let Some(p) = err.path() {
-                    let mut d = denied.lock().unwrap();
-                    if d.len() < DENIED_SAMPLES {
-                        d.push(p.to_path_buf());
-                    }
-                    drop(d);
-                    if let Some(&idx) = node_map.get(p) {
-                        tree.nodes[idx as usize].denied = true;
+
+            // 堆满后小于最小值的文件不可能入榜,worker 也就不会为它分配路径
+            let size = e.size;
+            if top.len() < TOP_N_LIMIT {
+                if let Some(name) = &e.name {
+                    top.push((Reverse(size), dir_idx, dir_path.join(name)));
+                }
+            } else if let Some(&(Reverse(min), _, _)) = top.peek() {
+                if size > min {
+                    if let Some(name) = &e.name {
+                        top.pop();
+                        top.push((Reverse(size), dir_idx, dir_path.join(name)));
                     }
                 }
             }
         }
-        // 统一 500ms 调度点:每 500ms 推一次进度;每 1s 顺便带一次部分快照。
-        // 快照要克隆整棵树并序列化成 JSON,频率过高会反噬扫描速度,故不放宽到 500ms。
+
+        for (idx, path) in new_jobs.drain(..) {
+            walker.push_job(idx, path);
+        }
+        // 把「值得保留路径」的下限同步给 worker:堆满后小文件不再分配 PathBuf
+        let floor = if top.len() < TOP_N_LIMIT {
+            0
+        } else {
+            top.peek().map(|(Reverse(m), _, _)| *m).unwrap_or(0)
+        };
+        walker.set_top_floor(floor);
+
+        // 统一 500ms 调度点:每 500ms 推一次进度;每 1.2s 顺便带一次部分快照。
+        // 快照要克隆整棵树并序列化成 JSON,频率过高会反噬扫描速度。
         if last_tick.elapsed() >= TICK_INTERVAL {
             last_tick = Instant::now();
             emit(ScanEvent::Tick {
@@ -433,7 +397,7 @@ fn run<F: FnMut(ScanEvent)>(
             if last_snap.elapsed() >= snap_gap {
                 last_snap = Instant::now();
                 let build_start = Instant::now();
-                let snapshot = build_partial(&tree, &top, &exts, &node_map, &denied, files, bytes);
+                let snapshot = build_partial(&tree, &top, &exts, &denied, files, bytes);
                 // 按本次构建耗时退避,给扫描主循环和 UI 留出余量
                 let cost = build_start.elapsed().saturating_mul(12);
                 snap_gap = cost.clamp(SNAPSHOT_INTERVAL, MAX_SNAPSHOT_GAP);
@@ -441,6 +405,9 @@ fn run<F: FnMut(ScanEvent)>(
             }
         }
     }
+
+    // 枚举结束:先收线程,再做最终聚合与序列化
+    walker.shutdown();
 
     // 自底向上聚合目录大小 (父节点总是先于子节点创建,逆序即可)
     for i in (1..tree.nodes.len()).rev() {
@@ -458,16 +425,10 @@ fn run<F: FnMut(ScanEvent)>(
     let mut top_files: Vec<FileHit> = top
         .into_vec()
         .into_iter()
-        .map(|(Reverse(size), path)| {
-            let dir_idx = node_map
-                .get(path.parent().unwrap_or(Path::new("")))
-                .copied()
-                .unwrap_or(ROOT);
-            FileHit {
-                path,
-                size,
-                dir_idx,
-            }
+        .map(|(Reverse(size), dir_idx, path)| FileHit {
+            path,
+            size,
+            dir_idx,
         })
         .collect();
     top_files.sort_unstable_by(|a, b| b.size.cmp(&a.size));
@@ -482,18 +443,9 @@ fn run<F: FnMut(ScanEvent)>(
         tree,
         top_files,
         ext_stats,
-        denied: denied.lock().unwrap().clone(),
+        denied: denied.lock().unwrap_or_else(|p| p.into_inner()).clone(),
         total_files: files,
         total_bytes: bytes,
     })));
     Ok(())
-}
-
-fn dir_display_name(path: &Path, root: &Path) -> String {
-    if path == root {
-        return path.to_string_lossy().into_owned();
-    }
-    path.file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.to_string_lossy().into_owned())
 }

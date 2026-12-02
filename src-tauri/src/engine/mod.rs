@@ -4,6 +4,8 @@
 pub mod deleter;
 pub mod dto;
 pub mod junk;
+/// 元数据遍历器:只读目录枚举自带的大小/类型,不逐文件 stat
+pub mod metawalk;
 pub mod scanner;
 pub mod tree;
 /// 解析注册表 UninstallString(跨平台纯逻辑,便于单元测试)
