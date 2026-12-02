@@ -76,6 +76,27 @@ fn scan_small_tree() {
     fs::remove_dir_all(&root).unwrap();
 }
 
+/// 取消:标志在启动前就已置位时,扫描应立即返回 Cancelled,
+/// 不等待目录枚举完成(元数据遍历器必须能感知取消,否则取消按钮会"卡住")
+#[test]
+fn scan_cancel_before_start() {
+    let cancel = Arc::new(AtomicBool::new(true));
+    let paused = Arc::new(AtomicBool::new(false));
+    let mut events = Vec::new();
+    scanner::run_scan(
+        std::env::temp_dir(),
+        cancel,
+        paused,
+        |ev| events.push(ev),
+    )
+    .expect("scan failed");
+    assert!(
+        matches!(events.last(), Some(ScanEvent::Cancelled)),
+        "取消后应只上报 Cancelled,实际事件数 {}",
+        events.len()
+    );
+}
+
 /// 后台删除事件:逐项上报 Started / Item,汇总正确的成功/失败数
 #[test]
 fn background_delete_reports_events() {
