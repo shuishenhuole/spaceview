@@ -12,6 +12,10 @@ dist
 dist-ssr
 *.local
 
+# Tauri updater 签名私钥(仅本地保存,CI 通过 Secrets 注入,严禁提交)
+.tauri-keys/
+*.pem
+
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json
