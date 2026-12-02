@@ -17,6 +17,12 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # runner 到 registry.npmjs.org 偶发空闲超时(EIDLETIMEOUT,443 连接被掐),
+  # 提高重试次数与超时阈值,配合下面的重试步骤降低偶发失败
+  NPM_CONFIG_FETCH_RETRIES: '5'
+  NPM_CONFIG_FETCH_RETRY_MINTIMEOUT: '20000'
+  NPM_CONFIG_FETCH_RETRY_MAXTIMEOUT: '120000'
+  NPM_CONFIG_FETCH_TIMEOUT: '300000'
 
 jobs:
   check:
@@ -43,7 +49,20 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
 
-      - run: npm ci
+      # registry 网络抖动(EIDLETIMEOUT / ECONNRESET)不该让整轮构建白跑,
+      # 失败后间隔重试三次;npm 自身也会按 fetch-retries 重试单个请求
+      - name: Install dependencies
+        shell: bash
+        run: |
+          for attempt in 1 2 3; do
+            if npm ci --no-audit --no-fund; then
+              exit 0
+            fi
+            echo "::warning::npm ci 第 ${attempt} 次失败(多为 registry 网络抖动),15 秒后重试"
+            sleep 15
+          done
+          echo "::error::npm ci 连续 3 次失败,请稍后重跑或检查 registry 连通性"
+          exit 1
 
       - name: Frontend build (vue-tsc + vite)
         run: npm run build
@@ -95,7 +114,20 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
 
-      - run: npm ci
+      # registry 网络抖动(EIDLETIMEOUT / ECONNRESET)不该让整轮构建白跑,
+      # 失败后间隔重试三次;npm 自身也会按 fetch-retries 重试单个请求
+      - name: Install dependencies
+        shell: bash
+        run: |
+          for attempt in 1 2 3; do
+            if npm ci --no-audit --no-fund; then
+              exit 0
+            fi
+            echo "::warning::npm ci 第 ${attempt} 次失败(多为 registry 网络抖动),15 秒后重试"
+            sleep 15
+          done
+          echo "::error::npm ci 连续 3 次失败,请稍后重跑或检查 registry 连通性"
+          exit 1
 
       # 私钥缺失/写错时,tauri 只会抛出 "Missing comment in secret key" 这类
       # 难以定位的 minisign 错误,并浪费十几分钟打包。这里提前判空并给出指引。
