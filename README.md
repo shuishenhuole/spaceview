@@ -149,6 +149,8 @@ cd src-tauri && cargo test # 引擎单元测试(聚合 / TopN / 扩展名 / 删�
 
 CI 规则：推送到任意分支或提交 PR 时只跑「测试 + 类型检查 + 前端构建」；只有推送 `v*` tag 才会打包三平台安装包并发布 Release。
 
+若某个平台在 `npm ci` 阶段报 `EIDLETIMEOUT` 或 `Invalid response body while trying to fetch ...`，是 runner 访问 registry.npmjs.org 的超时抖动，与 CPU 架构无关（同轮其他平台通常正常）。工作流已内置三次间隔重试与更长的 fetch 超时；仍失败时用 `gh run rerun <run-id> --failed` 单独重跑该任务即可。
+
 ## 自动更新与发布
 
 更新链路：`tauri-plugin-updater` 读取 GitHub Release 的 `latest.json` → 校验 `.sig` 签名 → 下载安装包 → 安装并重启。
