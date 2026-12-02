@@ -174,6 +174,16 @@ git push origin v0.2.0
 
 客户端行为：启动约 1.5 秒后静默检查一次；顶栏刷新图标可手动检查。发现新版本时弹窗展示版本号和更新说明，点击「下载并安装」后实时显示进度，完成后自动重启。浏览器 `npm run dev` 预览下没有原生 IPC，会自动跳过更新检查。
 
+**常见报错**
+
+| 报错 | 原因与处理 |
+| --- | --- |
+| `incorrect updater private key password: Missing comment in secret key` | `TAURI_SIGNING_PRIVATE_KEY` 实际取到的是空值：Secret 没建在当前仓库、名称拼错，或建成了 Environment secret。用 `gh secret list` 确认名称存在，再用 `gh secret set TAURI_SIGNING_PRIVATE_KEY < .tauri-keys/spaceview` 重设 |
+| `Missing encoded key in secret key` | 把已经是 base64 的私钥又编码了一次。直接粘贴 `spaceview` 文件的原文（单行 base64）即可 |
+| `failed to decode base64 secret key` | Secret 里带了换行或空格（例如 `base64 -w0` 之后又手工折行）。必须是单行、无空白 |
+
+私钥生成时未设密码，`TAURI_SIGNING_PRIVATE_KEY_PASSWORD` 留空即可。工作流在打包前会先校验该 Secret 是否为空，避免白跑一次三平台构建。
+
 ## 许可
 
 MIT © 2026 shuishenhuole
