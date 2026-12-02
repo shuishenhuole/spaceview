@@ -7,7 +7,7 @@ on:
   pull_request:
     branches: [main]
 
-# 默认只读;打包产物通过 upload-artifact 输出
+# 默认只读;打包任务单独提升为写权限,用于创建 Release
 permissions:
   contents: read
 
@@ -53,13 +53,27 @@ jobs:
         run: cargo test --verbose
 
   build:
-    name: Build ${{ matrix.os }}
-    # 仅在推送 tag(如 v0.1.0)时打包;main 提交只跑 check 测试
+    name: Build & Release ${{ matrix.os }} ${{ matrix.target }}
+    # 仅在推送 tag(如 v0.1.0)时打包并发布;main 提交只跑 check 测试
     if: startsWith(github.ref, 'refs/tags/')
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest, ubuntu-latest]
+        include:
+          - os: windows-latest
+            args: ''
+            target: x86_64
+          - os: macos-latest
+            args: '--target aarch64-apple-darwin'
+            target: aarch64
+          - os: macos-latest
+            args: '--target x86_64-apple-darwin'
+            target: x86_64
+          - os: ubuntu-latest
+            args: ''
+            target: x86_64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -70,6 +84,8 @@ jobs:
           cache: npm
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.os == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -83,17 +99,21 @@ jobs:
 
       - run: npm ci
 
-      - name: Build Tauri bundles
-        run: npm run tauri build
-
-      - name: Upload bundles
-        uses: actions/upload-artifact@v4
+      - name: Build bundles, sign artifacts and publish release
+        uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # 私钥内容由仓库 Secrets 注入(对应 .tauri-keys/spaceview,公钥写在 tauri.conf.json)
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
-          name: spaceview-${{ matrix.os }}
-          path: |
-            src-tauri/target/release/bundle/**/*.msi
-            src-tauri/target/release/bundle/**/*.exe
-            src-tauri/target/release/bundle/**/*.dmg
-            src-tauri/target/release/bundle/**/*.deb
-            src-tauri/target/release/bundle/**/*.AppImage
-          if-no-files-found: warn
+          tagName: ${{ github.ref_name }}
+          releaseName: 'SpaceView ${{ github.ref_name }}'
+          releaseBody: 'SpaceView ${{ github.ref_name }} 自动构建发布。请根据系统下载对应安装包。'
+          generateReleaseNotes: true
+          releaseDraft: false
+          prerelease: false
+          # 生成 latest.json + .sig,供客户端 updater 校验并下载
+          uploadUpdaterJson: true
+          updaterJsonPreferNsis: true
+          args: ${{ matrix.args }}

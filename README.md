@@ -27,6 +27,8 @@ src/                              # Web 前端
 ├── api.ts                        # Tauri commands 与事件订阅封装
 ├── types.ts                      # 与 Rust DTO 一一对应的类型
 ├── i18n.ts                       # 中 / 英双语字典
+├── composables/
+│   └── useUpdater.ts             # 自动更新的检查/下载/安装状态机
 ├── style.css                     # Tailwind v4 入口 + @theme inline 映射
 ├── styles/
 │   ├── theme.less                # 浅色 / 深色主题 tokens(Less 变量)
@@ -37,6 +39,7 @@ src/                              # Web 前端
 └── components/
     ├── ui/                       # shadcn-vue 生成的组件(Button/Select/Tabs/Dialog…)
     ├── Toolbar.vue               # 盘符选择、开始/取消/暂停、主题/动效/语言
+    ├── UpdateChecker.vue         # 更新入口、提示弹窗与下载进度
     ├── FilterBar.vue             # 名称搜索 + 大小阈值
     ├── DirectoryTree.vue         # 左侧目录树(递归 / 过滤态扁平列表)
     ├── TopFiles.vue              # 大文件 TopN(排序、多选、键盘导航)
@@ -99,6 +102,7 @@ src-tauri/                        # Rust 后端
 - **删除到回收站**：勾选后经确认移入回收站（trash），安全可恢复；失败项自动回到勾选集
 - **深色 / 浅色主题**、**中 / 英双语**、**减少动画**：一键切换并持久化
 - **受限目录容错**：无权限目录自动跳过并汇总列出，不中断扫描
+- **自动更新**：启动后静默检查 GitHub Release，发现新版本弹窗提示；支持手动检查、下载进度与安装后自动重启
 
 ## 开发
 
@@ -123,6 +127,33 @@ npm run tauri build        # 打包桌面应用
 
 cd src-tauri && cargo test # 引擎单元测试(聚合 / TopN / 扩展名 / 删除模型同步)
 ```
+
+## 自动更新与发布
+
+更新链路：`tauri-plugin-updater` 读取 GitHub Release 的 `latest.json` → 校验 `.sig` 签名 → 下载安装包 → 安装并重启。
+
+**一次性配置（仓库维护者）**
+
+1. 签名密钥已生成在 `.tauri-keys/`（该目录已被 `.gitignore` 忽略）：
+   - `spaceview`：**私钥**，绝不提交、不外传；丢失后将无法为已安装用户发布更新。
+   - `spaceview.pub`：公钥，内容已写入 `src-tauri/tauri.conf.json` 的 `plugins.updater.pubkey`。
+2. 把私钥写入 GitHub 仓库 Secrets（Settings → Secrets and variables → Actions → New repository secret）：
+   - 名称：`TAURI_SIGNING_PRIVATE_KEY`
+   - 值：`spaceview` 文件的完整内容
+   - 本项目生成密钥时未设置密码，因此无需 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`（工作流仍会读取该可选变量，留空即可）。
+   - 也可用 GitHub CLI 在仓库根目录执行：`gh secret set TAURI_SIGNING_PRIVATE_KEY < .tauri-keys/spaceview`
+3. 确认三处版本号一致：`package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`。
+
+**发布流程**
+
+```bash
+git tag v0.2.0
+git push origin v0.2.0
+```
+
+推送 `v*` tag 后，CI 会为 Windows / macOS（Intel + Apple Silicon）/ Linux 构建安装包，签名后连同 `latest.json` 一起上传到同名 GitHub Release。请勿把该 Release 改为草稿或删除，否则 `releases/latest/download/latest.json` 将失效，客户端将检查不到更新。
+
+客户端行为：启动约 1.5 秒后静默检查一次；顶栏刷新图标可手动检查。发现新版本时弹窗展示版本号和更新说明，点击「下载并安装」后实时显示进度，完成后自动重启。浏览器 `npm run dev` 预览下没有原生 IPC，会自动跳过更新检查。
 
 ## 许可
 
