@@ -2,10 +2,10 @@ name: SpaceView Build
 
 on:
   push:
-    branches: [main]
+    # 任意分支推送都只跑测试;推送 v* tag 才打包发布
+    branches: ['**']
     tags: ['v*']
   pull_request:
-    branches: [main]
 
 # 默认只读;打包任务单独提升为写权限,用于创建 Release
 permissions:
@@ -22,8 +22,8 @@ jobs:
   check:
     name: Test & type-check
     runs-on: ubuntu-latest
-    # 仅 main 分支提交与 PR 时执行测试;打 tag 走 build 直接打包
-    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    # 非 tag 的推送与所有 PR 只跑测试;打 tag 交给 build 打包
+    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
     steps:
       - uses: actions/checkout@v4
 
@@ -54,7 +54,7 @@ jobs:
 
   build:
     name: Build & Release ${{ matrix.os }} ${{ matrix.target }}
-    # 仅在推送 tag(如 v1.1.2)时打包并发布;main 提交只跑 check 测试
+    # 仅推送 tag(如 v1.1.2)时打包并发布;其余推送由 check 跑测试
     if: startsWith(github.ref, 'refs/tags/')
     permissions:
       contents: write
