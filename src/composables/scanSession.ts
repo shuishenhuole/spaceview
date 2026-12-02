@@ -58,22 +58,66 @@ export const deleting = ref<DeleteJobState | null>(null);
 let firstDeleteError = "";
 let lastDeleteDone = 0;
 
-/** 快照按帧合并:一帧内只应用最后一个结果,避免连续 JSON 刷新阻塞交互 */
+/** 快照调度:只保留最新一份,等主线程空闲后再落到 UI。
+ *
+ *  后端推送的是整棵目录树,JSON 解析 + Vue 重算 + DOM 补丁都在 WebView 主线程。
+ *  原来"收到就 requestAnimationFrame 应用"仍会和点击/输入争抢时间片,
+ *  全盘扫描时表现为按钮点不动、窗口拖动掉帧。现在加两道闸门:
+ *   1. 距上次应用至少 SNAPSHOT_MIN_GAP_MS;
+ *   2. 用户刚交互过(点击/键盘/滚轮)就再延后一小段,先保证操作跟手。
+ *  终值(Done)不走这套调度,扫描一结束立刻展示完整结果。 */
+const SNAPSHOT_MIN_GAP_MS = 1200;
+const INTERACTION_QUIET_MS = 350;
+
 let pendingSnapshot: ScanResult | null = null;
-let snapshotScheduled = false;
+let snapshotTimer: number | null = null;
+let lastSnapshotAppliedAt = 0;
+let lastInteractionAt = 0;
+let interactionWatched = false;
+
+/** 记录最近一次用户输入时刻,用于把快照让到交互之后 */
+function noteInteraction(): void {
+  lastInteractionAt = performance.now();
+}
+
+/** 只需监听一次;这些监听属于应用级会话,不随路由卸载 */
+function watchInteraction(): void {
+  if (interactionWatched) return;
+  interactionWatched = true;
+  for (const type of ["pointerdown", "keydown", "wheel"] as const) {
+    window.addEventListener(type, noteInteraction, { passive: true });
+  }
+}
+
+/** 丢弃尚未应用的快照(重新扫描 / 取消 / 失败 / 完成时调用) */
+function clearPendingSnapshot(): void {
+  if (snapshotTimer !== null) {
+    window.clearTimeout(snapshotTimer);
+    snapshotTimer = null;
+  }
+  pendingSnapshot = null;
+}
 
 function applySnapshot(p: ScanResult): void {
   pendingSnapshot = p;
-  if (snapshotScheduled) return;
-  snapshotScheduled = true;
-  requestAnimationFrame(() => {
-    snapshotScheduled = false;
+  if (snapshotTimer !== null) return;
+
+  const now = performance.now();
+  const gapWait = SNAPSHOT_MIN_GAP_MS - (now - lastSnapshotAppliedAt);
+  const quietWait = INTERACTION_QUIET_MS - (now - lastInteractionAt);
+  const wait = Math.max(0, gapWait, quietWait);
+
+  snapshotTimer = window.setTimeout(() => {
+    snapshotTimer = null;
     const next = pendingSnapshot;
     pendingSnapshot = null;
-    // 不再判断组件是否存活:状态在模块级,组件卸载也照常更新,
-    // 回到页面时直接呈现最新进度
-    if (phase.value === "scanning" && next) result.value = next;
-  });
+    if (!next || phase.value !== "scanning") return;
+    // 再让出一帧:大对象替换放在渲染间隙,避免与输入处理同帧执行
+    requestAnimationFrame(() => {
+      lastSnapshotAppliedAt = performance.now();
+      if (phase.value === "scanning") result.value = next;
+    });
+  }, wait);
 }
 
 const handlers = {
@@ -87,6 +131,8 @@ const handlers = {
    *  (父节点总是先于子节点入 Arena,节点索引在快照与终值间稳定) */
   onSnapshot: (p: ScanResult): void => applySnapshot(p),
   onDone: (p: ScanResult): void => {
+    // 终值必须立即呈现,不再等待空闲调度
+    clearPendingSnapshot();
     result.value = p;
     deletedPaths.value = [];
     phase.value = "done";
@@ -97,9 +143,11 @@ const handlers = {
   },
   /** 后台删除结束后 Rust 已把 apply_deleted 同步进模型,这里整体替换 */
   onUpdated: (p: ScanResult): void => {
+    clearPendingSnapshot();
     result.value = p;
   },
   onCancelled: (): void => {
+    clearPendingSnapshot();
     phase.value = "idle";
     result.value = null;
     paused.value = false;
@@ -107,6 +155,7 @@ const handlers = {
     selected.value = [];
   },
   onFailed: (message: string): void => {
+    clearPendingSnapshot();
     phase.value = "failed";
     error.value = message;
     result.value = null;
@@ -165,6 +214,7 @@ let binding: Promise<void> | null = null;
 
 /** 确保后端事件监听已绑定。重复调用安全,只在首次真正执行。 */
 export function ensureScanEvents(): Promise<void> {
+  watchInteraction();
   binding ??= bindScanEvents(handlers).then(() => undefined);
   return binding;
 }
@@ -176,6 +226,7 @@ export async function startScan(root: string): Promise<void> {
   if (phase.value === "scanning") return;
 
   epoch.value += 1;
+  clearPendingSnapshot();
   result.value = null;
   deletedPaths.value = [];
   selected.value = [];
