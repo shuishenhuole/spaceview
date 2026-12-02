@@ -166,8 +166,8 @@ cd src-tauri && cargo test # 引擎单元测试(聚合 / TopN / 扩展名 / 删�
 **发布流程**
 
 ```bash
-git tag v0.2.0
-git push origin v0.2.0
+git tag v1.1.1
+git push origin v1.1.1
 ```
 
 推送 `v*` tag 后，CI 会为 Windows / macOS（Intel + Apple Silicon）/ Linux 构建安装包，签名后连同 `latest.json` 一起上传到同名 GitHub Release。请勿把该 Release 改为草稿或删除，否则 `releases/latest/download/latest.json` 将失效，客户端将检查不到更新。

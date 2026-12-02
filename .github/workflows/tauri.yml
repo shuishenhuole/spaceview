@@ -54,7 +54,7 @@ jobs:
 
   build:
     name: Build & Release ${{ matrix.os }} ${{ matrix.target }}
-    # 仅在推送 tag(如 v0.1.0)时打包并发布;main 提交只跑 check 测试
+    # 仅在推送 tag(如 v1.1.1)时打包并发布;main 提交只跑 check 测试
     if: startsWith(github.ref, 'refs/tags/')
     permissions:
       contents: write
